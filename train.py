@@ -182,6 +182,17 @@ class WindowSource:
     def get_batch(self):
         b = self._hx.shape[0]
         starts = np.random.randint(0, self.n - self.bs - 1, size=(b, 1), dtype=np.int64)
+        return self.batch_at(starts)
+
+    def fixed_starts(self, n_batches, seed):
+        """Window starts for n_batches batches, drawn once from a private RNG so
+        every evaluation scores the same text and the training stream is untouched."""
+        rng = np.random.RandomState(seed)
+        b = self._hx.shape[0]
+        return [rng.randint(0, self.n - self.bs - 1, size=(b, 1)).astype(np.int64)
+                for _ in range(n_batches)]
+
+    def batch_at(self, starts):
         idx = starts + self._offs
         # zero-copy gather: write directly into the pinned memory's numpy view
         # instead of allocating an intermediate torch tensor via from_numpy
@@ -231,6 +242,46 @@ def build(cfg, device, stride, compile_on):
 
 def raw_model(m):
     return getattr(m, "_orig_mod", m)
+
+
+def decay_groups(model):
+    """Weight decay on matrices only: decaying the 1-D RMSNorm gains pulls them
+    toward zero for no benefit. Tied wte/lm_head appears once in parameters()."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    return ([p for p in params if p.dim() >= 2], [p for p in params if p.dim() < 2])
+
+
+def make_optimizer(model, lr, weight_decay=0.1):
+    decay, no_decay = decay_groups(model)
+    return torch.optim.AdamW([{"params": decay, "weight_decay": weight_decay},
+                              {"params": no_decay, "weight_decay": 0.0}],
+                             lr=lr, betas=(0.9, 0.95), fused=True)
+
+
+def load_optimizer_state(opt, model, sd):
+    """Load an optimizer state, including one saved before the decay split.
+    Old checkpoints have one group indexed in model.parameters() order; map
+    each parameter's state to its index in the new two-group layout."""
+    if len(sd["param_groups"]) == len(opt.param_groups):
+        opt.load_state_dict(sd)
+        return
+    if len(sd["param_groups"]) != 1:
+        raise ValueError(f"optimizer state has {len(sd['param_groups'])} groups, expected 1 or "
+                         f"{len(opt.param_groups)}")
+    print("[train] legacy single-group optimizer state: mapping it to decay/no-decay groups")
+    old_order = [p for p in model.parameters() if p.requires_grad]
+    new_order = [p for g in opt.param_groups for p in g["params"]]
+    new_index = {id(p): i for i, p in enumerate(new_order)}
+    old_ids = sd["param_groups"][0]["params"]
+    if len(old_ids) != len(new_order):
+        raise ValueError("legacy optimizer state does not match the model's parameters")
+    state = {new_index[id(old_order[k])]: sd["state"][old_id]
+             for k, old_id in enumerate(old_ids) if old_id in sd["state"]}
+    legacy = {k: v for k, v in sd["param_groups"][0].items() if k not in ("params", "weight_decay")}
+    groups = []
+    for g, cur in zip(opt.state_dict()["param_groups"], opt.param_groups):
+        groups.append({**g, **legacy, "weight_decay": cur["weight_decay"]})
+    opt.load_state_dict({"state": state, "param_groups": groups})
 
 
 def bench(args, cfg, device, data_dir, masked):
@@ -291,6 +342,8 @@ def main():
     p.add_argument("--tokens", type=float, default=0, help="token budget; overrides --epochs")
     p.add_argument("--max-steps", type=int, default=0)
     p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--eval-batches", type=int, default=8,
+                   help="validation batches per eval; the same fixed windows every time")
     p.add_argument("--log-every", type=int, default=20)
     p.add_argument("--checkpoint", choices=list(STRIDES), default="selective")
     p.add_argument("--no-compile", action="store_true")
@@ -298,6 +351,8 @@ def main():
     p.add_argument("--resume", action="store_true")
     p.add_argument("--bench", action="store_true")
     args = p.parse_args()
+    if args.eval_batches < 1:
+        p.error("--eval-batches must be at least 1")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(1337)
@@ -325,6 +380,9 @@ def main():
     val_src = WindowSource(f"{args.data_dir}/val_ids.bin",
                            f"{args.data_dir}/val_mask.bin" if masked else None,
                            args.block_size, args.batch_size, device)
+    # random windows made val loss move with the sample as well as the model, so
+    # best.pt could be picked on noise: score the same windows at every eval
+    val_starts = val_src.fixed_starts(args.eval_batches, seed=1234)
 
     if args.max_steps > 0:
         max_steps = args.max_steps
@@ -334,8 +392,7 @@ def main():
         max_steps = max(1, int(args.epochs * meta["train_tokens"] / tps_step))
     warmup = min(2000, max_steps // 50)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1,
-                            betas=(0.9, 0.95), fused=True)
+    opt = make_optimizer(model, args.lr)
     amp = torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
 
     os.makedirs(args.ckpt_dir, exist_ok=True)
@@ -358,7 +415,7 @@ def main():
             print(f"[train] ignoring {ckpt_path}: architecture mismatch, starting fresh")
         else:
             raw_model(model).load_state_dict(c["model"])
-            opt.load_state_dict(c["optimizer"])
+            load_optimizer_state(opt, model, c["optimizer"])
             start, best = c["step"], c["best_val"]
             print(f"[train] resumed at step {start} (best {best:.4f})")
         del c
@@ -385,14 +442,14 @@ def main():
     signal.signal(signal.SIGINT, interrupt)
 
     @torch.no_grad()
-    def evaluate(n=8):
+    def evaluate():
         # eager module: flipping train/eval on a compiled one makes dynamo build
         # a second graph and re-guard the training graph on the way back
         raw = raw_model(model)
         raw.eval()
         tot, cnt = 0.0, 0
-        for _ in range(n):
-            x, y, m = val_src.get_batch()
+        for starts in val_starts:
+            x, y, m = val_src.batch_at(starts)
             with amp:
                 lg, _ = raw(x)
             k = int(m.sum()) if m is not None else y.numel()

@@ -172,14 +172,13 @@ def generate(model, idx, max_new, temperature=1.0, top_k=None, repetition_penalt
         logits = out[0] if isinstance(out, tuple) else out
         logits = logits[:, -1, :] / temperature
         
-        # Apply repetition penalty to tokens already in the context
+        # Apply repetition penalty once to each distinct token already in the
+        # context (as chat.py does); looping over positions penalized a token
+        # once per occurrence
         if repetition_penalty != 1.0:
-            for i in range(idx.size(1)):
-                token = idx[0, i].item()
-                if logits[0, token] > 0:
-                    logits[0, token] /= repetition_penalty
-                else:
-                    logits[0, token] *= repetition_penalty
+            seen = torch.unique(idx[0])
+            v = logits[0, seen]
+            logits[0, seen] = torch.where(v > 0, v / repetition_penalty, v * repetition_penalty)
 
         # top-k filtering
         if top_k is not None:

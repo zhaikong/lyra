@@ -9,6 +9,9 @@ Weights stay fp32 and the forward pass runs under autocast, matching how
 instruct.py sampled during training. Casting the module itself to bf16 would
 also cast the RMSNorm reductions, which is a different computation.
 """
+import utils.http_session
+import utils.transport
+import utils.session
 import argparse
 import dataclasses
 import json
